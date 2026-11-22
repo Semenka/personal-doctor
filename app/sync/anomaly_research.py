@@ -514,18 +514,34 @@ def advisor_section(config: SyncConfig, day: date) -> str:
 
 
 def run_anomaly_review(config: SyncConfig, today: date) -> Dict[str, Any]:
-    """Build the review and send the alert-level findings to the phone."""
+    """Build the review and send the alert-level findings to the phone.
+
+    Runs at 07:41 and again late morning, once the night has fully synced.
+    A finding already alerted today is not sent twice.
+    """
+    earlier = load_anomaly_review(config, today) or {}
+    alerted = set(earlier.get("alerted_keys") or [])
+    if earlier.get("alert_sent") and not alerted:  # reviews saved before alerted_keys
+        alerted = {a["key"] for a in earlier.get("anomalies") or [] if a.get("severity") == "alert"}
+
     review = build_anomaly_review(config, today)
-    review["alert_sent"] = False
-    message = render_alert(review)
+    new_alerts = [
+        a for a in review.get("anomalies") or []
+        if a.get("severity") == "alert" and a["key"] not in alerted
+    ]
+    review["alert_sent"] = bool(earlier.get("alert_sent"))
+    message = render_alert({**review, "anomalies": new_alerts}) if new_alerts else ""
     if message:
         try:
             from .whatsapp_sender import _run_openclaw_send
 
-            review["alert_sent"] = bool(_run_openclaw_send(message))
+            if _run_openclaw_send(message):
+                review["alert_sent"] = True
+                alerted |= {a["key"] for a in new_alerts}
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"anomaly alert send failed: {exc}")
-        _path(config, today).write_text(json.dumps(review, indent=2, ensure_ascii=False))
+    review["alerted_keys"] = sorted(alerted)
+    _path(config, today).write_text(json.dumps(review, indent=2, ensure_ascii=False))
     return review
 
 

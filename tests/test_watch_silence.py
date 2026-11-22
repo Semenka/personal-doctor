@@ -119,8 +119,9 @@ def test_whatsapp_digest_carries_watch_silent_line(monkeypatch, tmp_path):
     assert ws.send_whatsapp_advice(cfg, advice) is True
     lines = sent["msg"].splitlines()
     assert lines[0].startswith("🩺 Daily Plan — 2026-09-06")
-    assert lines[1].startswith("⚠️ Fitbit Air silent 33d · Pebble never (phone steps only")
-    assert "google_health_api_auth" in lines[1] and "Sync to Health Connect" in lines[1]
+    assert lines[1] == "❗ Key now"
+    assert lines[2].startswith("• ⚠️ Fitbit Air silent 33d · Pebble never (phone steps only")
+    assert "google_health_api_auth" in lines[2] and "Sync to Health Connect" in lines[2]
 
 
 def test_whatsapp_digest_partial_silence_does_not_claim_missing_sleep(monkeypatch, tmp_path):
@@ -139,8 +140,8 @@ def test_whatsapp_digest_partial_silence_does_not_claim_missing_sleep(monkeypatc
         "context_summary": {"watch_devices": "Pebble silent 3d"},
     }
     assert ws.send_whatsapp_advice(cfg, advice) is True
-    line = sent["msg"].splitlines()[1]
-    assert line.startswith("ℹ️ Pebble silent 3d — the other watch is reporting")
+    line = sent["msg"].splitlines()[2]
+    assert line.startswith("• ℹ️ Pebble silent 3d — the other watch is reporting")
     assert "no sleep/HRV" not in line and "Sync to Health Connect" in line
 
 

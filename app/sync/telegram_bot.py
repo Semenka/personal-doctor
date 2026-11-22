@@ -254,6 +254,38 @@ def _answer_question(config: Any, chat: str, question: str) -> None:
         _call("sendMessage", {"chat_id": chat, "text": chunk, "disable_web_page_preview": True})
 
 
+def plan_messages(config: Any, today: Optional[date] = None) -> List[str]:
+    """Today's full plan (steps, reasons, sources) as plain-text messages.
+
+    The morning digest carries one line per action; this is where the rest
+    lives. Split on action boundaries to stay under Telegram's 4096 chars.
+    """
+    import json
+    import re
+    from datetime import datetime
+
+    day = today or datetime.now(tz=getattr(config, "timezone", None)).date()
+    path = config.data_dir / "advisor" / f"daily_advice_{day.isoformat()}.json"
+    try:
+        text = str(json.loads(path.read_text()).get("advice") or "")
+    except (OSError, ValueError):
+        text = ""
+    if not text.strip():
+        return [f"No plan stored for {day.isoformat()} yet — it is written at 08:00."]
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1", text)  # keep the label, drop the URL
+    text = re.sub(r"^#+\s*", "", text, flags=re.MULTILINE).replace("**", "").replace("*", "")
+    parts: List[str] = []
+    current = ""
+    for block in re.split(r"\n(?=\d+\. |[A-Z][^\n]{0,40}\n)", text):
+        if current and len(current) + len(block) > 3800:
+            parts.append(current.strip())
+            current = ""
+        current += "\n" + block
+    if current.strip():
+        parts.append(current.strip())
+    return [p[:4000] for p in parts[:4]]
+
+
 def _handle_message(message: Dict[str, Any], config: Any = None) -> None:
     text = (message.get("text") or "").strip()
     chat = str((message.get("chat") or {}).get("id", ""))
@@ -276,6 +308,10 @@ def _handle_message(message: Dict[str, Any], config: Any = None) -> None:
     # Free text = a question for the Health OS. Only the owner's chat is
     # answered: health data never goes to anyone else who finds the bot.
     if not owner or config is None:
+        return
+    if text.startswith("/plan"):
+        for part in plan_messages(config):
+            _call("sendMessage", {"chat_id": chat, "text": part})
         return
     if text.startswith("/ask"):
         text = text[4:].strip()

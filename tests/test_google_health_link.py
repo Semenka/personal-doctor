@@ -140,4 +140,4 @@ def test_digest_line_carries_the_phone_link(monkeypatch, tmp_path):
     cfg = types.SimpleNamespace(data_dir=tmp_path, email_to="", smtp_host="", server_url="http://100.64.0.2:8000")
     ws.send_whatsapp_advice(cfg, {"date": "2026-09-06", "model": "x", "advice": "1. **Walk**",
                                   "context_summary": {"watch_devices": "Fitbit Air silent 33d"}})
-    assert "http://100.64.0.2:8000/auth/google-health" in sent["msg"].splitlines()[1]
+    assert "http://100.64.0.2:8000/auth/google-health" in sent["msg"].splitlines()[2]

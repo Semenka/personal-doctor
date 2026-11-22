@@ -434,8 +434,6 @@ def _yesterday_activity_line(config: SyncConfig, day: str) -> str:
         parts.append(f"{steps:,} steps")
         if fb.get("active_minutes"):
             parts.append(f"{fb['active_minutes']} active min")
-        if fb.get("active_zone_minutes"):
-            parts.append(f"AZM {fb['active_zone_minutes']}")
     sleep = fb.get("sleep_hours") or oura.get("sleep_hours") or 0
     if sleep:
         src = "ring" if not fb.get("sleep_hours") and oura.get("sleep_hours") else "watch"
@@ -463,6 +461,95 @@ def _completion_footer(config: SyncConfig) -> str:
     return "✅ Mark actions done via the buttons in today's email."
 
 
+def _short_when(when: str) -> str:
+    """'12:30–12:38 PM, Paris time.' → '12:30–12:38 PM'."""
+    return re.sub(r",?\s*Paris time", "", when or "", flags=re.IGNORECASE).strip().rstrip(".")
+
+
+def _overdue_line(config: SyncConfig, day: str) -> str:
+    """The overdue check-ups in one line, the fertility test named first."""
+    from datetime import date
+
+    from .checkup_schedule import overdue_lab_visits
+
+    overdue = overdue_lab_visits(config, date.fromisoformat(day))
+    if not overdue:
+        return ""
+    # The hormone panel is filed under fertility too; the spermogram is the
+    # test the conception goal turns on, so it leads when it is overdue.
+    lead = next((v for v in overdue if v.get("key") == "sperm_analysis"), None) or next(
+        (v for v in overdue if v.get("category") == "fertility"), None
+    )
+    if lead is None:  # otherwise the one that slipped most recently
+        lead = min(overdue, key=lambda v: v.get("days_overdue", 0))
+    name = str(lead.get("name") or lead.get("key") or "check-up").split(" (")[0]
+    line = f"🧪 Overdue: {name} ({lead.get('days_overdue', '?')} d)"
+    rest = len(overdue) - 1
+    if rest:
+        line += f" and {rest} other check-up{'s' if rest != 1 else ''}"
+    return line + " — book one lab visit"
+
+
+def _watch_warning(config: SyncConfig, advice: Dict[str, Any]) -> str:
+    """One line when a watch has stopped reporting ('' when all are)."""
+    summary = advice.get("context_summary") or {}
+    if not isinstance(summary, dict):
+        return ""
+    stale_days = summary.get("fitbit_stale_days") or 0
+    silent_days = summary.get("watch_silent_days") or 0
+    if stale_days:
+        return f"⚠️ Fitbit Air not synced ({stale_days}d) — check Fitbit + Health Connect"
+    if not (silent_days or summary.get("watch_devices")):
+        return ""
+    # Phone steps still arrive, so the old check stays green; a watch itself
+    # is silent. Name each silent device and its one-line fix.
+    what = summary.get("watch_devices") or f"Watch silent {silent_days}d"
+    fixes = []
+    if "Fitbit" in what:
+        link_url = f"{getattr(config, 'server_url', '') or 'http://localhost:8000'}/auth/google-health"
+        fixes.append(
+            f"Fitbit: link the cloud from this phone {link_url} "
+            "(= google_health_api_auth) or fix Health Connect sync"
+        )
+    if "Pebble" in what:
+        fixes.append("Pebble app → Settings → Health → Sync to Health Connect")
+    if silent_days:
+        # Every watch is quiet: sleep/HRV really are missing.
+        line = f"⚠️ {what} (phone steps only, no sleep/HRV)"
+    else:
+        # One watch is quiet, another reported — 2026-09-26 said "no
+        # sleep/HRV" above a footer showing sleep 8.6h and HRV 20.
+        line = f"ℹ️ {what} — the other watch is reporting"
+    return line + (" — " + "; ".join(fixes) if fixes else "")
+
+
+def _key_now_lines(config: SyncConfig, advice: Dict[str, Any], day: str, limit: int = 3) -> List[str]:
+    """What needs him today beyond the routine: a silent watch, an anomaly
+    with its researched fix, overdue tests. Empty on an unremarkable day."""
+    out: List[str] = []
+    try:
+        warn = _watch_warning(config, advice)
+        if warn:
+            out.append(warn)
+    except Exception as exc:
+        logger.warning(f"watch warning line failed: {exc}")
+    try:
+        from datetime import date as _date
+
+        from .anomaly_research import digest_lines
+
+        out += digest_lines(config, _date.fromisoformat(day))[:2]
+    except Exception:
+        pass
+    try:
+        line = _overdue_line(config, day)
+        if line:
+            out.append(line)
+    except Exception as exc:
+        logger.warning(f"overdue line failed: {exc}")
+    return out[:limit]
+
+
 def send_whatsapp_advice(
     config: SyncConfig, advice: Dict[str, Any], email_fallback: bool = False
 ) -> bool:
@@ -472,18 +559,21 @@ def send_whatsapp_advice(
     (``daily_email_mode``): the scheduler mails the full plan instead when this
     returns False, so a failed morning never produces two emails.
 
-    Message shape:
+    Message shape — short, what matters first (2026-11-22: the digest had
+    grown to 38 lines, most of them a lab dashboard and paper list that were
+    identical every morning, while the one thing that could not wait — an
+    overdue spermogram — was not in it at all):
         🩺 Daily Plan — YYYY-MM-DD
-        ⚠️ <anomaly> → <researched corrective action>   (only when flagged)
-        Top 3 for energy & fertility:
-        ⚡ 1. Energy: <title> — <when>
-           ↳ <step a>
-        🌱 2. Fertility: <title> — <when>
-           ↳ <step a>
-        ⚡🌱 3. Both: <title> — <when>
-        📊 biomarkers · 📋 protocol · 📚 papers
-        ⌚ Yesterday: <finalized steps / active min / sleep if measured>
-        ✅ Tick actions done (1 tap): <tracker Sheet URL>
+        ❗ Key now                       (only when there is something)
+        • <anomaly> → <researched corrective action>
+        • 🧪 Overdue: <check-up> (N d) and M others — book one lab visit
+        Top 3 today
+        ⚡ 1. <title> — <when>
+        🌱 2. <title> — <when>
+        ⚡🌱 3. <title> — <when>
+        📊 labs: one snapshot line       (full dashboard the week results arrive)
+        ⌚ Yesterday: <steps / active min / sleep / HRV / RHR>
+        ✅ Tap an action below when it's done. Steps and reasons: /plan
 
     If the advice is a stale-wearable short-circuit, send a different short message.
     """
@@ -499,98 +589,43 @@ def send_whatsapp_advice(
         )
         return _run_openclaw_send(message)
 
-    parsed = _extract_priority_and_backup(advice_text)
-    micro_wins = parsed.get("micro_wins", [])
     top = _extract_top_actions(advice_text)
     has_goals = any(a["goal"] for a in top)
 
-    # Each action carries its goal, time and first concrete step so the phone
-    # digest is actionable on its own (titles alone forced a trip to email).
-    # Kept short: every action shows its time; only the FIRST shows its
-    # how-to step (three step lines doubled the plan block). Markdown bold
-    # markers are stripped — the phone shows them as literal asterisks.
-    def _action_lines(icon: str, label: str, action: Dict[str, str], with_step: bool) -> List[str]:
-        head = f"{icon} {label}: {action['title']}".replace("**", "")
-        if action["when"]:
-            head += f" — {action['when']}".replace("**", "").rstrip(".")
-        out = [head]
-        if with_step and action["step"]:
-            out.append(f"   ↳ {action['step']}".replace("**", ""))
-        return out
-
     lines = [f"🩺 Daily Plan — {day}"]
-    if has_goals:
-        lines.append("Top 3 for energy & fertility:")
-    plan_lines: List[str] = []
+
+    # What cannot wait goes above the routine list.
+    key = _key_now_lines(config, advice, str(day))
+    if key:
+        lines.append("❗ Key now")
+        lines += [f"• {k}" for k in key]
+
+    # One line per action. Steps and reasons are a tap away (/plan on the
+    # bot, or the email), so they no longer ride along every morning.
+    # Markdown bold is stripped — the phone shows it as literal asterisks.
+    if top:
+        lines.append("Top 3 today" if has_goals else "Today")
     for i, action in enumerate(top):
         if has_goals:
             icon = _GOAL_ICON.get(action["goal"].lower(), "🎯")
-            label = f"{i + 1}. {action['goal'] or 'Health'}"
+            label = f"{i + 1}."
         else:  # plans written before the Top 3 format
-            icon, label = (("🎯", "Priority"), ("🔁", "Backup"), ("➕", "Also"))[i]
-        plan_lines += _action_lines(icon, label, action, with_step=(i == 0))
+            icon, label = (("🎯", "Priority:"), ("🔁", "Backup:"), ("➕", "Also:"))[i]
+        head = f"{icon} {label} {action['title']}"
+        when = _short_when(action["when"])
+        if when:
+            head += f" — {when}"
+        lines.append(head.replace("**", ""))
     if not top:
-        plan_lines.append("🎯 Priority: (see email)")
-    lines += plan_lines
+        lines.append("🎯 Priority: (see email)")
 
-    # What the watches flagged this morning, with the researched fix.
-    try:
-        from datetime import date as _date
-
-        from .anomaly_research import digest_lines
-
-        anomaly = digest_lines(config, _date.fromisoformat(str(day)))
-    except Exception:
-        anomaly = []
-    if anomaly:
-        lines.insert(1, "\n".join(anomaly))
-
-    # If Fitbit Air hadn't synced by 8 AM, surface a one-line nudge on the phone channel
-    # too (the full plan below still ships from labs + protocol). Drives the user
-    # to restore the phone-side bridge the same day.
-    summary = advice.get("context_summary") or {}
-    stale_days = summary.get("fitbit_stale_days") or 0
-    silent_days = summary.get("watch_silent_days") or 0
-    if stale_days:
-        lines.insert(1, f"⚠️ Fitbit Air not synced ({stale_days}d) — check Fitbit + Health Connect")
-    elif silent_days or summary.get("watch_devices"):
-        # Phone steps still arrive, so the old check stays green; a watch
-        # itself is silent. Name each silent device and its one-line fix.
-        devices = summary.get("watch_devices") or ""
-        what = devices or f"Watch silent {silent_days}d"
-        fixes = []
-        if "Fitbit" in what:
-            link_url = f"{getattr(config, 'server_url', '') or 'http://localhost:8000'}/auth/google-health"
-            fixes.append(
-                f"Fitbit: link the cloud from this phone {link_url} "
-                "(= google_health_api_auth) or fix Health Connect sync"
-            )
-        if "Pebble" in what:
-            fixes.append("Pebble app → Settings → Health → Sync to Health Connect")
-        if silent_days:
-            # Every watch is quiet: sleep/HRV really are missing.
-            line = f"⚠️ {what} (phone steps only, no sleep/HRV)"
-        else:
-            # One watch is quiet, another reported — 2026-09-26 said "no
-            # sleep/HRV" above a footer showing sleep 8.6h and HRV 20.
-            line = f"ℹ️ {what} — the other watch is reporting"
-        if fixes:
-            line += " — " + "; ".join(fixes)
-        lines.insert(1, line)
-    if micro_wins:
-        # Strip trailing dash/em-dash descriptions for the WhatsApp short form
-        trimmed = [w.split("—")[0].strip() for w in micro_wins]
-        lines.append("⚡ Quick wins: " + " · ".join(trimmed))
-
-    # Biomarker dashboard — semen + hormones + blood/hema/vitamins, with
-    # 🟢/🔴/🟡 status dots. Category-balanced so blood markers aren't drowned
-    # out by sperm swings.
+    # Labs: one snapshot line, or the dashboard in the week new results
+    # arrive (render_whatsapp_summary decides).
     try:
         from .biomarker_dashboard import render_whatsapp_summary
 
         bm = render_whatsapp_summary(config, per_group=3)
         if bm:
-            lines.append("")
             lines.append(bm)
     except Exception as exc:
         logger.warning(f"biomarker WhatsApp summary failed: {exc}")
@@ -618,35 +653,19 @@ def send_whatsapp_advice(
         except Exception as exc:
             logger.warning(f"protocol WhatsApp block failed: {exc}")
 
-    # Recent papers are in the email only — on the phone they were three
-    # near-identical lines every morning.
-
     # Wearable line: yesterday's FINALIZED day, not today's 08:00 stub
-    # ("Steps: 12"). Falls back to the two-device comparison only when both
-    # wearables genuinely reported today.
+    # ("Steps: 12"). The device line appears only when a worn watch missed days.
     try:
-        from .device_compare import _has_oura, compare_metrics, render_compare_whatsapp
+        yline = _yesterday_activity_line(config, day)
+        if yline:
+            lines.append(yline)
+        from datetime import date as _ddate
 
-        rows = compare_metrics(config, day)
-        if rows and _has_oura(rows):
-            lines.append("")
-            lines.append(render_compare_whatsapp(config, day))
-        else:
-            yline = _yesterday_activity_line(config, day)
-            if yline:
-                lines.append("")
-                lines.append(yline)
-        # Device comparison in one line (full dashboard is in the email).
-        try:
-            from datetime import date as _ddate
+        from .device_dashboard import render_phone_line
 
-            from .device_dashboard import render_phone_line
-
-            dline = render_phone_line(config, _ddate.fromisoformat(day), only_if_issue=True)
-            if dline:
-                lines.append(dline)
-        except Exception as exc:
-            logger.warning(f"device comparison line failed: {exc}")
+        dline = render_phone_line(config, _ddate.fromisoformat(str(day)), only_if_issue=True)
+        if dline:
+            lines.append(dline)
     except Exception as exc:
         logger.warning(f"wearable WhatsApp line failed: {exc}")
 
@@ -654,9 +673,8 @@ def send_whatsapp_advice(
     # general OpenClaw agent, so "reply 1/2/done" never reached this app (the
     # only /whatsapp/inbound hits ever were a local test on 2026-04-18). Point
     # at the tracker Sheet, which works from the phone with one tap.
-    lines.append("")
     if keyboard:
-        lines.append("✅ Tap an action below when it's done.")
+        lines.append("✅ Tap an action below when it's done. Steps and reasons: /plan")
     else:
         lines.append(_completion_footer(config))
 

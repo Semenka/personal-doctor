@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -70,6 +70,7 @@ def load_primary_wearable_history(
             payload["_date"] = d.isoformat()
             payload.setdefault("source", "fitbit" if path == fitbit_path else "oura")
             _drop_fallback_stages(payload)
+            hold_unfinished_night(payload)
             if path == fitbit_path and oura_path.exists():
                 try:
                     payload = overlay_ring_recovery(
@@ -96,6 +97,47 @@ def _drop_fallback_stages(payload: Dict[str, Any]) -> None:
     if src and src != "fitbit":
         for key in _STAGE_KEYS:
             payload.pop(key, None)
+
+
+# The 07:40 sync usually lands while he is still asleep (nights run to about
+# 07:45-08:30 Paris), so the watch has only uploaded the first hours: on
+# 2026-11-14, -15 and -20 a 7.3 h, 7.8 h and 6.5 h night read as 4.5 h, 4.2 h
+# and 4.8 h, a "short night" alert went out each time and the 11-15 plan
+# warned about "driving after only 4.2 hours of sleep". A night whose last
+# recorded minute is this recent is not a finished night.
+UNFINISHED_NIGHT_HOURS = 3.0
+_NIGHT_KEYS = ("sleep_hours", "deep_sleep_min", "rem_sleep_min", "light_sleep_min", "efficiency")
+
+
+def night_is_unfinished(payload: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    """True when the record's sleep ended so recently it may still be running."""
+    raw = payload.get("sleep_end")
+    if not raw or not payload.get("sleep_hours"):
+        return False
+    try:
+        end = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    age_h = ((now or datetime.now(timezone.utc)) - end).total_seconds() / 3600
+    return -1.0 <= age_h < UNFINISHED_NIGHT_HOURS
+
+
+def hold_unfinished_night(payload: Dict[str, Any], now: Optional[datetime] = None) -> None:
+    """Blank the sleep totals of a night that may still be in progress.
+
+    The partial figure is kept under ``provisional_sleep_hours`` for display;
+    everything that judges the night (anomalies, averages, the plan) sees "not
+    measured yet", which it already handles.
+    """
+    if not night_is_unfinished(payload, now):
+        return
+    payload["provisional_sleep_hours"] = payload.get("sleep_hours")
+    payload["sleep_provisional"] = True
+    for key in _NIGHT_KEYS:
+        if key in payload:
+            payload[key] = 0
 
 
 # Recovery metrics the Oura ring measures and the phone relay never delivers.

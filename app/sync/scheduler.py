@@ -360,6 +360,20 @@ def _fitbit_payload_improves(old, new) -> bool:
     return False
 
 
+def run_late_morning_recheck() -> None:
+    """10:30 — re-read the watch once the night is certainly over.
+
+    The 07:40 sync usually catches him asleep, so last night is held as
+    unfinished and not judged. This pass pulls the completed night and lets
+    the anomaly review alert on it if it really was short.
+    """
+    try:
+        run_fitbit_sync()
+    except Exception as exc:
+        print(f"Late-morning watch sync failed: {exc}")
+    run_anomaly_detector_job()
+
+
 def run_fitbit_sync() -> None:
     """07:40 — pull the day's Fitbit Air data into fitbit_<date>.json.
 

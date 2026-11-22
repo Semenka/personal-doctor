@@ -384,6 +384,7 @@ def start_server():
     from app.sync.config import load_config
     from app.sync.scheduler import (
         run_anomaly_detector_job,
+        run_late_morning_recheck,
         run_auto_credit_job,
         run_daily_advisor,
         run_fitbit_sync,
@@ -416,6 +417,8 @@ def start_server():
                       id="overdue_checkups", misfire_grace_time=3600)
     scheduler.add_job(run_anomaly_detector_job, "cron", hour=7, minute=41,
                       id="anomaly_daily", misfire_grace_time=3600)
+    scheduler.add_job(run_late_morning_recheck, "cron", hour=10, minute=30,
+                      id="late_morning_recheck", misfire_grace_time=3600)
     scheduler.add_job(run_supplement_check_job, "cron", hour=7, minute=45,
                       id="supplement_daily", misfire_grace_time=3600)
     scheduler.add_job(run_whatsapp_evening_nudge, "cron", hour=21, minute=0,
@@ -549,6 +552,7 @@ def start_server():
     logger.info("    07:38  Oura ring sweep (sporadic nights, last 7 days)")
     logger.info("    07:40  Fitbit Air data sync")
     logger.info("    07:41  Anomaly detector")
+    logger.info("    10:30  Watch re-sync + anomaly re-check (completed night)")
     logger.info("    07:45  Supplement inventory check")
     logger.info("    08:00  AI daily advisor → email + WhatsApp")
     logger.info("    08:05  Check-up reconcile + overdue alert")
