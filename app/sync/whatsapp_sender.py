@@ -506,13 +506,16 @@ def send_whatsapp_advice(
 
     # Each action carries its goal, time and first concrete step so the phone
     # digest is actionable on its own (titles alone forced a trip to email).
-    def _action_lines(icon: str, label: str, action: Dict[str, str]) -> List[str]:
-        head = f"{icon} {label}: {action['title']}"
+    # Kept short: every action shows its time; only the FIRST shows its
+    # how-to step (three step lines doubled the plan block). Markdown bold
+    # markers are stripped — the phone shows them as literal asterisks.
+    def _action_lines(icon: str, label: str, action: Dict[str, str], with_step: bool) -> List[str]:
+        head = f"{icon} {label}: {action['title']}".replace("**", "")
         if action["when"]:
-            head += f" — {action['when']}"
+            head += f" — {action['when']}".replace("**", "").rstrip(".")
         out = [head]
-        if action["step"]:
-            out.append(f"   ↳ {action['step']}")
+        if with_step and action["step"]:
+            out.append(f"   ↳ {action['step']}".replace("**", ""))
         return out
 
     lines = [f"🩺 Daily Plan — {day}"]
@@ -525,7 +528,7 @@ def send_whatsapp_advice(
             label = f"{i + 1}. {action['goal'] or 'Health'}"
         else:  # plans written before the Top 3 format
             icon, label = (("🎯", "Priority"), ("🔁", "Backup"), ("➕", "Also"))[i]
-        plan_lines += _action_lines(icon, label, action)
+        plan_lines += _action_lines(icon, label, action, with_step=(i == 0))
     if not top:
         plan_lines.append("🎯 Priority: (see email)")
     lines += plan_lines
@@ -615,16 +618,8 @@ def send_whatsapp_advice(
         except Exception as exc:
             logger.warning(f"protocol WhatsApp block failed: {exc}")
 
-    # Recent papers — green/red impact-coded.
-    try:
-        from .biomarker_dashboard import render_whatsapp_research
-
-        papers = render_whatsapp_research(config, day)
-        if papers:
-            lines.append("")
-            lines.append(papers)
-    except Exception as exc:
-        logger.warning(f"papers WhatsApp block failed: {exc}")
+    # Recent papers are in the email only — on the phone they were three
+    # near-identical lines every morning.
 
     # Wearable line: yesterday's FINALIZED day, not today's 08:00 stub
     # ("Steps: 12"). Falls back to the two-device comparison only when both
@@ -647,7 +642,7 @@ def send_whatsapp_advice(
 
             from .device_dashboard import render_phone_line
 
-            dline = render_phone_line(config, _ddate.fromisoformat(day))
+            dline = render_phone_line(config, _ddate.fromisoformat(day), only_if_issue=True)
             if dline:
                 lines.append(dline)
         except Exception as exc:

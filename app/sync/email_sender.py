@@ -421,7 +421,7 @@ def send_advice_email(config: SyncConfig, advice: Dict[str, Any]) -> None:
     advice_text = advice["advice"]
 
     # Convert markdown-ish advice to simple HTML
-    html_body = _markdown_to_html(advice_text)
+    html_body = _markdown_to_html(advice_text, drop_title=True)
 
     # Highlight the single highest-impact action (F9)
     best_mover_html = _build_best_mover_html(config, day)
@@ -521,10 +521,14 @@ def send_advice_email(config: SyncConfig, advice: Dict[str, Any]) -> None:
     # Lab reports: None" line that described nothing about them.
     kind = report_kind(advice)
     is_daily = kind == "Daily Health Plan"
+    # One quiet line. The per-kind lab inventory ("unclassified ×13,
+    # sperm_test ×11, …") is internal bookkeeping, not morning reading.
+    n_reports = len(ctx.get("lab_report_types", []) or [])
     meta_html = (
-        f"Fitbit Air data: {oura_badge} &bull; Lab reports: {lab_types}{scan_info} &bull; "
+        f"Watch data: {'yes' if ctx.get('fitbit_available') else 'no'} &bull; "
+        f"{n_reports} lab reports on file{scan_info} &bull; "
         if is_daily else ""
-    ) + f"Model: {advice.get('model', 'N/A')}"
+    ) + f"{advice.get('model', 'N/A')}"
     meta_plain = f"Fitbit Air data: {oura_badge} | Lab reports: {lab_types}\n" if is_daily else ""
 
     html = f"""\
@@ -534,7 +538,9 @@ def send_advice_email(config: SyncConfig, advice: Dict[str, Any]) -> None:
   body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
          max-width: 640px; margin: 0 auto; padding: 20px; color: #1a1a1a; }}
   h2 {{ color: #2563eb; border-bottom: 2px solid #2563eb; padding-bottom: 8px; }}
-  h3 {{ color: #1e40af; margin-top: 24px; }}
+  h3 {{ color: #1e40af; margin: 22px 0 6px; }}
+  p {{ margin: 6px 0; line-height: 1.45; }}
+  li {{ line-height: 1.45; }}
   .meta {{ font-size: 13px; color: #6b7280; margin-bottom: 24px; }}
   .footer {{ margin-top: 32px; padding-top: 16px; border-top: 1px solid #e5e7eb;
              font-size: 12px; color: #9ca3af; }}
@@ -626,63 +632,88 @@ def send_advice_email(config: SyncConfig, advice: Dict[str, Any]) -> None:
             server.sendmail(msg["From"], [config.email_to], msg.as_string())
 
 
-def _markdown_to_html(text: str) -> str:
-    """Minimal markdown-to-HTML for the advice text."""
-    lines = text.split("\n")
-    html_lines = []
-    in_list = False
+def _md_inline(text: str) -> str:
+    """Inline markdown → HTML: links, bold, italics, code."""
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+                  r'<a href="\2" style="color:#2563eb;">\1</a>', text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
+    text = re.sub(r"(?<![\w*])\*([^*\n]+?)\*(?![\w*])", r"<em>\1</em>", text)
+    text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
+    return text
 
-    for line in lines:
+
+def _markdown_to_html(text: str, drop_title: bool = False) -> str:
+    """Minimal markdown-to-HTML for the advice text.
+
+    Renders what the advisor actually writes: headings, numbered actions
+    (keeping their numbers), bullets, links, bold and italics. Blank lines
+    add no extra spacing — paragraph margins already separate blocks (the
+    old <br> per blank line doubled the email's height), and raw
+    ``[title](url)`` / ``*italic*`` no longer leak into the email as text.
+    ``drop_title`` skips a leading ``## …`` that repeats the email header.
+    """
+    html_lines: List[str] = []
+    open_list = ""  # "", "ul" or "ol"
+    li_open = False  # a numbered action's <li> stays open for its detail lines
+    seen_content = False
+
+    def close_item() -> None:
+        nonlocal li_open
+        if li_open:
+            html_lines.append("</li>")
+            li_open = False
+
+    def close_list() -> None:
+        nonlocal open_list
+        close_item()
+        if open_list:
+            html_lines.append(f"</{open_list}>")
+            open_list = ""
+
+    for line in text.split("\n"):
         stripped = line.strip()
-
         if not stripped:
-            if in_list:
-                html_lines.append("</ul>")
-                in_list = False
-            html_lines.append("<br>")
             continue
 
-        # Headings
         if stripped.startswith("### "):
-            if in_list:
-                html_lines.append("</ul>")
-                in_list = False
-            html_lines.append(f"<h3>{stripped[4:]}</h3>")
+            close_list()
+            html_lines.append(f"<h3>{_md_inline(stripped[4:])}</h3>")
+            seen_content = True
             continue
         if stripped.startswith("## "):
-            if in_list:
-                html_lines.append("</ul>")
-                in_list = False
-            html_lines.append(f"<h2>{stripped[3:]}</h2>")
+            close_list()
+            if drop_title and not seen_content:
+                seen_content = True
+                continue
+            html_lines.append(f"<h2>{_md_inline(stripped[3:])}</h2>")
+            seen_content = True
             continue
+        seen_content = True
 
-        # Bold
-        stripped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", stripped)
-
-        # Numbered list items
-        if re.match(r"^\d+\.\s", stripped):
-            if not in_list:
-                html_lines.append("<ul>")
-                in_list = True
-            content = re.sub(r"^\d+\.\s*", "", stripped)
-            html_lines.append(f"<li>{content}</li>")
+        num = re.match(r"^(\d+)\.\s+(.*)", stripped)
+        if num:
+            if open_list != "ol":
+                close_list()
+                html_lines.append('<ol style="padding-left:22px;margin:10px 0 4px;">')
+                open_list = "ol"
+            close_item()
+            html_lines.append(f'<li value="{num.group(1)}" style="margin-top:10px;">{_md_inline(num.group(2))}')
+            li_open = True
             continue
-
-        # Bullet list items
         if stripped.startswith("- "):
-            if not in_list:
-                html_lines.append("<ul>")
-                in_list = True
-            html_lines.append(f"<li>{stripped[2:]}</li>")
+            if open_list != "ul":
+                close_list()
+                html_lines.append('<ul style="padding-left:22px;margin:6px 0;">')
+                open_list = "ul"
+            html_lines.append(f"<li>{_md_inline(stripped[2:])}</li>")
             continue
 
-        # Regular paragraph
-        if in_list:
-            html_lines.append("</ul>")
-            in_list = False
-        html_lines.append(f"<p>{stripped}</p>")
+        # Detail lines of a numbered action stay inside its <li>.
+        if open_list == "ol" and li_open:
+            html_lines.append(f'<div style="margin:4px 0;">{_md_inline(stripped)}</div>')
+            continue
+        close_list()
+        html_lines.append(f"<p>{_md_inline(stripped)}</p>")
 
-    if in_list:
-        html_lines.append("</ul>")
-
+    close_list()
     return "\n".join(html_lines)

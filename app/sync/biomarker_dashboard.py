@@ -217,7 +217,115 @@ def _ref_annotation(marker: Biomarker) -> str:
     return " · ".join(parts)
 
 
-def render_email_dashboard_html(config: SyncConfig, max_markers: int = 10) -> str:
+LAB_FRESH_DAYS = 7  # full lab cards for a week after a new result, compact after
+
+
+def latest_lab_date(config: SyncConfig) -> Optional[str]:
+    """Date of the most recent lab reading of any tracked marker."""
+    dates = [pts[-1].date for pts in all_series(config).values() if pts]
+    return max(dates) if dates else None
+
+
+def labs_are_fresh(config: SyncConfig, today: Optional["date"] = None) -> bool:
+    from datetime import date as _date
+
+    last = latest_lab_date(config)
+    if not last:
+        return False
+    try:
+        age = ((today or _date.today()) - _date.fromisoformat(last[:10])).days
+    except ValueError:
+        return False
+    return age <= LAB_FRESH_DAYS
+
+
+def _lab_snapshot(config: SyncConfig):
+    """(out_of_range, in_range) lists of (marker, trend) for ≥2-reading markers."""
+    flagged, fine = [], []
+    for bid in key_biomarkers(config, min_points=2):
+        m, t = BY_ID.get(bid), compute_trend(config, bid)
+        if not (m and t):
+            continue
+        (flagged if t.last_flagged in ("low", "high") else fine).append((m, t))
+    flagged.sort(key=lambda mt: -abs(mt[1].pct_change))
+    return flagged, fine
+
+
+def render_email_compact_html(config: SyncConfig) -> str:
+    """Daily lab snapshot: what is out of range, everything else in one line.
+
+    Lab values only change when a new report arrives (every few weeks), yet
+    the full dashboard — 10 cards, ~650 words, sparklines Gmail strips —
+    was repeated in every morning email. The full cards still appear for
+    LAB_FRESH_DAYS after a new result.
+    """
+    from datetime import date as _date
+
+    flagged, fine = _lab_snapshot(config)
+    if not (flagged or fine):
+        return ""
+    last = latest_lab_date(config) or ""
+    try:
+        n_days = (_date.today() - _date.fromisoformat(last[:10])).days
+        age = f" &middot; {n_days} days ago"
+        if n_days > 90 and flagged:
+            age += ' &middot; <b style="color:#b45309;">repeat test due</b>'
+    except ValueError:
+        age = ""
+    rows = ""
+    for m, t in flagged:
+        arrow = {"improving": "&#x2197;", "declining": "&#x2198;"}.get(t.direction, "&rarr;")
+        color = {"improving": "#059669", "declining": "#dc2626"}.get(t.direction, "#6b7280")
+        rows += (
+            '<tr>'
+            f'<td style="padding:5px 8px 5px 0;font-size:13px;color:#111827;border-bottom:1px solid #f1f5f9;">'
+            f'&#x1F534; {escape(m.name_en)}</td>'
+            f'<td style="padding:5px 8px;font-size:13px;font-weight:700;color:#111827;text-align:right;'
+            f'white-space:nowrap;border-bottom:1px solid #f1f5f9;">{t.last_value:g} {escape(m.unit)}</td>'
+            f'<td style="padding:5px 0;font-size:12px;color:{color};text-align:right;white-space:nowrap;'
+            f'border-bottom:1px solid #f1f5f9;">{arrow} {t.direction} (was {t.first_value:g})</td>'
+            '</tr>'
+        )
+    fine_txt = ", ".join(escape(m.name_en) for m, _ in fine[:12]) + (" &hellip;" if len(fine) > 12 else "")
+    return (
+        '<div style="margin-top:28px;padding:14px 18px;background:#f9fafb;'
+        'border-radius:12px;border:1px solid #e5e7eb;">'
+        '<h3 style="color:#1e40af;margin:0 0 2px 0;font-size:16px;">&#x1F4CA; Labs</h3>'
+        f'<div style="font-size:12px;color:#6b7280;margin-bottom:8px;">Last result {escape(last[:10])}{age}'
+        f' &middot; {len(flagged)} out of range, {len(fine)} in range</div>'
+        + (f'<table cellspacing="0" cellpadding="0" border="0" style="width:100%;">{rows}</table>' if rows else "")
+        + (f'<div style="font-size:12px;color:#374151;margin-top:8px;">&#x1F7E2; In range: {fine_txt}</div>'
+           if fine else "")
+        + '<div style="font-size:11px;margin-top:8px;text-align:right;">'
+          f'<a href="{config.server_url}/biomarkers" style="color:#2563eb;">All charts &rarr;</a></div>'
+        '</div>'
+    )
+
+
+def render_whatsapp_compact(config: SyncConfig) -> str:
+    """One or two lines of labs for the phone digest on ordinary days."""
+    flagged, fine = _lab_snapshot(config)
+    if not (flagged or fine):
+        return ""
+    last = (latest_lab_date(config) or "")[:10]
+    if not flagged:
+        return f"📊 Labs ({last}): all {len(fine)} tracked markers in range"
+    names = ", ".join(f"{m.name_en.lower()} {t.last_value:g}{m.unit}" for m, t in flagged[:4])
+    more = f" +{len(flagged) - 4}" if len(flagged) > 4 else ""
+    return f"📊 Labs ({last}): 🔴 {len(flagged)} out of range — {names}{more} · 🟢 {len(fine)} in range"
+
+
+def render_email_dashboard_html(config: SyncConfig, max_markers: int = 10,
+                                compact: Optional[bool] = None) -> str:
+    # Compact by default; the full cards only while a lab result is new.
+    if compact is None:
+        compact = not labs_are_fresh(config)
+    if compact:
+        return render_email_compact_html(config)
+    return _render_email_dashboard_full_html(config, max_markers)
+
+
+def _render_email_dashboard_full_html(config: SyncConfig, max_markers: int = 10) -> str:
     """Compact biomarker dashboard for the daily email.
 
     Ranks markers by clinical urgency (out-of-range first, then declining,
@@ -321,6 +429,7 @@ _BIOMARKER_GROUPS: Dict[str, List[str]] = {
 
 def render_whatsapp_summary(
     config: SyncConfig, per_group: int = 3, include_groups: Optional[List[str]] = None,
+    compact: Optional[bool] = None,
 ) -> str:
     """Group-balanced biomarker summary so blood markers aren't crowded out by
     sperm parameter swings.
@@ -330,6 +439,12 @@ def render_whatsapp_summary(
     in each. Result is a multi-section WhatsApp message with explicit labels
     so the user sees blood test trends as prominently as semen analysis.
     """
+    # Ordinary days: one line. The 19-line block only while a result is new.
+    if compact is None:
+        compact = not labs_are_fresh(config)
+    if compact and not include_groups:
+        return render_whatsapp_compact(config)
+
     keys = key_biomarkers(config, min_points=2)
     if not keys:
         return ""

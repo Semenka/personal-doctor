@@ -199,7 +199,13 @@ def _legend(devs: List[str]) -> str:
     )
 
 
-def render_email_html(config: Any, day: date, days: int = 7) -> str:
+def render_email_html(config: Any, day: date, days: int = 7,
+                      full: Optional[bool] = None) -> str:
+    """Compact on ordinary days (cards + last night + verdict); the
+    night-by-night / day-by-day charts once a week (Sunday) — they barely
+    change from one morning to the next and made every email long."""
+    if full is None:
+        full = day.weekday() == 6
     data = build(config, day, days)
     rows = data["rows"]
     if not any(r["steps"] or r["sleep"] for r in rows) and not data["last_night"]:
@@ -282,26 +288,36 @@ def render_email_html(config: Any, day: date, days: int = 7) -> str:
         '<div style="font-size:17px;font-weight:800;color:#0f172a;">&#x231A; Your wearables, side by side</div>'
         f'<div style="font-size:12px;color:#64748b;margin:2px 0 8px;">Last {days} days &middot; &#9733; = the reading the analysis used</div>'
         f'<table cellspacing="0" cellpadding="0" border="0" style="width:100%;"><tr>{cards}</tr></table>'
-        + section("Last night", "Each device's own measurement of the same night")
-        + f'<table cellspacing="0" cellpadding="0" border="0" style="width:100%;">{last_night_html}</table>'
-        + section("Sleep, night by night", _legend(["fitbit_air", "pebble", "oura"]))
-        + f'<table cellspacing="0" cellpadding="0" border="0" style="width:100%;">{sleep_rows}</table>'
-        + section("Steps, day by day", _legend(["fitbit_air", "pebble", "phone"])
-                  + ' &middot; "used" = Google&rsquo;s merged count: the Air where worn, the others where not')
-        + f'<table cellspacing="0" cellpadding="0" border="0" style="width:100%;">{step_rows}</table>'
+        + ((section("Last night", "Each device's own measurement of the same night")
+            + f'<table cellspacing="0" cellpadding="0" border="0" style="width:100%;">{last_night_html}</table>')
+           if ln else "")
+        + ((section("Sleep, night by night", _legend(["fitbit_air", "pebble", "oura"]))
+            + f'<table cellspacing="0" cellpadding="0" border="0" style="width:100%;">{sleep_rows}</table>'
+            + section("Steps, day by day", _legend(["fitbit_air", "pebble", "phone"])
+                      + ' &middot; "used" = Google&rsquo;s merged count: the Air where worn, the others where not')
+            + f'<table cellspacing="0" cellpadding="0" border="0" style="width:100%;">{step_rows}</table>')
+           if full else "")
         + '<div style="margin-top:12px;padding:10px 12px;background:#ffffff;border-radius:10px;'
           'border:1px solid #e2e8f0;font-size:12px;color:#0f172a;">'
           f'<b>How well do they agree?</b> {verdict_line}</div>'
-        + '<div style="margin-top:8px;font-size:11px;color:#64748b;">Used for analysis: sleep, HRV, '
-          'resting HR, SpO2 &rarr; Fitbit Air (Pebble if the Air missed the night) &middot; steps &rarr; '
-          'Google&rsquo;s merged count &middot; Oura &rarr; shown whenever the ring is worn.</div>'
-        '</div>'
+        + ('<div style="margin-top:8px;font-size:11px;color:#64748b;">Used for analysis: sleep, HRV, '
+           'resting HR, SpO2 &rarr; Fitbit Air (Pebble if the Air missed the night) &middot; steps &rarr; '
+           'Google&rsquo;s merged count &middot; Oura &rarr; shown whenever the ring is worn.</div>'
+           if full else
+           '<div style="margin-top:8px;font-size:11px;color:#64748b;">Night-by-night and '
+           'day-by-day charts come with Sunday&rsquo;s email.</div>')
+        + '</div>'
     )
 
 
-def render_phone_line(config: Any, day: date, days: int = 7) -> str:
+def render_phone_line(config: Any, day: date, days: int = 7,
+                      only_if_issue: bool = False) -> str:
     data = build(config, day, days)
     if not any(r["steps"] or r["sleep"] for r in data["rows"]):
+        return ""
+    # "Air 7/7 · Pebble 7/7" every morning is noise; with only_if_issue the
+    # line appears only when a worn watch missed more than one day.
+    if only_if_issue and all(data["coverage"].get(d, 0) >= days - 1 for d in ("fitbit_air", "pebble")):
         return ""
     parts = []
     for dev in ("fitbit_air", "pebble"):
