@@ -188,6 +188,7 @@ def build_brief(config: SyncConfig, today: date) -> Dict[str, Any]:
     """Assemble the full weekly brief. Returns {date, markdown, sections}."""
     from ..admin.claims import render_claims_summary
     from ..care.providers import render_care_summary, render_lab_slip
+    from ..research.demography_21c import render_demography_21c
     from ..research.journal_watch import load_latest_journal_watch
 
     def _journal() -> str:
@@ -198,6 +199,7 @@ def build_brief(config: SyncConfig, today: date) -> Dict[str, Any]:
 
     sections = [
         ("Goal status", lambda: _goal_status(config, today)),
+        ("21st-century demography", render_demography_21c),
         ("Journal watch", _journal),
         ("Appointments", lambda: render_care_summary(config, today)),
         ("Lab slip", lambda: render_lab_slip(config, today)),
@@ -257,6 +259,7 @@ def _to_whatsapp(markdown: str, limit: int = 3500) -> str:
         "💶 Reimbursements",
         "🧾 Lab slip (ordonnance à demander)",
         "⚙️ System health",
+        "🌍 21st-century demography",
         "Protocol implications",
     ]
     def rank(name: str) -> int:
